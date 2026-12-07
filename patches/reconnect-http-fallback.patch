@@ -1,0 +1,513 @@
+diff --git a/codex-rs/cli/src/doctor.rs b/codex-rs/cli/src/doctor.rs
+index 16b1e1fa9fde2f9c61be5bcad2015142fc354bc8..af80701d7a156e3c29a05074de1415b9d5e044bb 100644
+--- a/codex-rs/cli/src/doctor.rs
++++ b/codex-rs/cli/src/doctor.rs
+@@ -2515,6 +2515,7 @@ fn websocket_error_detail(err: &ApiError) -> String {
+         // These variants format fixed text; retry metadata is typed and never printed.
+         ApiError::ContentFilter
+         | ApiError::WebsocketMessageTooLarge
++        | ApiError::WebsocketReconnectNoResponse
+         | ApiError::ContextWindowExceeded
+         | ApiError::SpendLimitExceeded(_)
+         | ApiError::QuotaExceeded
+diff --git a/codex-rs/codex-api/src/api_bridge.rs b/codex-rs/codex-api/src/api_bridge.rs
+index dadd9280687427fb40e6681340f303656ace905e..e4488444b1fdbfa9d363b397370ec47126a9cffb 100644
+--- a/codex-rs/codex-api/src/api_bridge.rs
++++ b/codex-rs/codex-api/src/api_bridge.rs
+@@ -31,6 +31,7 @@ pub fn map_api_error(err: ApiError) -> CodexErr {
+         | ApiError::Api { .. }
+         | ApiError::Stream(_)
+         | ApiError::WebsocketMessageTooLarge
++        | ApiError::WebsocketReconnectNoResponse
+         | ApiError::ContentFilter
+         | ApiError::ResponseIncomplete(_)
+         | ApiError::ContextWindowExceeded
+@@ -75,6 +76,9 @@ fn map_api_error_details(err: ApiError) -> CodexErr {
+         ApiError::WebsocketMessageTooLarge => {
+             CodexErr::new(CodexErrorDetails::WebsocketMessageTooLarge)
+         }
++        ApiError::WebsocketReconnectNoResponse => {
++            CodexErr::new(CodexErrorDetails::WebsocketReconnectNoResponse)
++        }
+         ApiError::ContentFilter => CodexErr::new(CodexErrorDetails::ContentFilter),
+         ApiError::ResponseIncomplete(incomplete) => {
+             CodexErr::new(CodexErrorDetails::ResponseIncomplete(incomplete))
+diff --git a/codex-rs/codex-api/src/api_bridge_tests.rs b/codex-rs/codex-api/src/api_bridge_tests.rs
+index e49d5ddb4647e3ad046d71761707bddc09779459..e5a2fe423f1053c70a2ac8067b3189ac7c9061dc 100644
+--- a/codex-rs/codex-api/src/api_bridge_tests.rs
++++ b/codex-rs/codex-api/src/api_bridge_tests.rs
+@@ -11,6 +11,13 @@ fn map_api_error_maps_server_overloaded() {
+     assert!(matches!(err.details(), CodexErrorDetails::ServerOverloaded));
+ }
+ 
++#[test]
++fn websocket_reconnect_no_response_uses_existing_http_fallback() {
++    let err = map_api_error(ApiError::WebsocketReconnectNoResponse);
++    assert!(err.requires_http_fallback());
++    assert!(err.retry_delay(/*retry_count*/ 1).is_some());
++}
++
+ #[tokio::test(start_paused = true)]
+ async fn http_policy_capacity_preserves_retry_advice_and_terminal_behavior() {
+     use std::time::Duration;
+diff --git a/codex-rs/codex-api/src/endpoint/responses_websocket.rs b/codex-rs/codex-api/src/endpoint/responses_websocket.rs
+index b4d30345a2ac5cc5c696ca55938752bd124e147a..34019d57cfc1774653afe742c79316a50295957c 100644
+--- a/codex-rs/codex-api/src/endpoint/responses_websocket.rs
++++ b/codex-rs/codex-api/src/endpoint/responses_websocket.rs
+@@ -521,17 +521,37 @@ impl ResponsesWebsocketConnection {
+     }
+ 
+     /// Gives the observer the serialized request before private tool results are attached.
++    pub async fn stream_request_with_observer(
++        &self,
++        request: ResponsesWsRequest<'_>,
++        connection_reused: bool,
++        turn_state: Option<Arc<OnceLock<String>>>,
++        on_encoded: impl FnOnce(&bytes::Bytes),
++    ) -> Result<ResponseStream, ApiError> {
++        self.stream_request_with_reconnect_timeout(
++            request,
++            connection_reused,
++            turn_state,
++            /*first_response_timeout*/ None,
++            on_encoded,
++        )
++        .await
++    }
++
++    /// Gives the observer the serialized request and optionally bounds the reconnect's
++    /// wait for the first provider response.
+     #[instrument(
+         name = "responses_websocket.stream_request",
+         level = "info",
+         skip_all,
+         fields(transport = "responses_websocket", api.path = "/responses")
+     )]
+-    pub async fn stream_request_with_observer(
++    pub async fn stream_request_with_reconnect_timeout(
+         &self,
+         request: ResponsesWsRequest<'_>,
+         connection_reused: bool,
+         turn_state: Option<Arc<OnceLock<String>>>,
++        first_response_timeout: Option<Duration>,
+         on_encoded: impl FnOnce(&bytes::Bytes),
+     ) -> Result<ResponseStream, ApiError> {
+         let (tx_event, rx_event) =
+@@ -645,6 +665,7 @@ impl ResponsesWebsocketConnection {
+                         tx_event.clone(),
+                         request_text,
+                         idle_timeout,
++                        first_response_timeout,
+                         telemetry,
+                         turn_state.as_deref(),
+                         &timing_log_context,
+@@ -1088,6 +1109,7 @@ async fn run_websocket_response_stream(
+     tx_event: mpsc::Sender<std::result::Result<ResponseEvent, ApiError>>,
+     request_text: WsRequestText,
+     idle_timeout: Duration,
++    first_response_timeout: Option<Duration>,
+     telemetry: Option<Arc<dyn WebsocketTelemetry>>,
+     turn_state: Option<&OnceLock<String>>,
+     timing_log_context: &ResponsesWebsocketTimingLogContext,
+@@ -1112,6 +1134,11 @@ async fn run_websocket_response_stream(
+         )
+         .await?;
+ 
++    // Start the grace period only once the request is flushed. No response has been observed yet,
++    // so a fallback cannot discard a tool invocation or partial output from this attempt.
++    let mut first_response_deadline = first_response_timeout
++        .filter(|_| matches!(send_outcome, WsSendOutcome::Flushed))
++        .map(|duration| Instant::now() + duration);
+     // A response owns its interrupt, and create must be sent before interrupt.
+     let mut interrupt_request = interrupt.clone().fuse();
+     let mut interruption = None;
+@@ -1120,10 +1147,29 @@ async fn run_websocket_response_stream(
+     let mut awaiting_interrupt_ack = false;
+     loop {
+         let poll_start = Instant::now();
+-        let response = tokio::select! {
+-            response = tokio::time::timeout(idle_timeout, ws_stream.next()) => {
+-                response.map_err(|_| ApiError::Stream("idle timeout waiting for websocket".into()))
++        let idle_deadline = poll_start + idle_timeout;
++        let reconnect_deadline =
++            first_response_deadline.filter(|deadline| *deadline <= idle_deadline);
++        let receive = async {
++            // Once this absolute deadline expires, continuously queued keepalives cannot extend it.
++            if reconnect_deadline.is_some_and(|deadline| deadline <= poll_start) {
++                return Err(ApiError::WebsocketReconnectNoResponse);
+             }
++            tokio::time::timeout_at(
++                reconnect_deadline.unwrap_or(idle_deadline),
++                ws_stream.next(),
++            )
++            .await
++            .map_err(|_| {
++                if reconnect_deadline.is_some() {
++                    ApiError::WebsocketReconnectNoResponse
++                } else {
++                    ApiError::Stream("idle timeout waiting for websocket".into())
++                }
++            })
++        };
++        let response = tokio::select! {
++            response = receive => response,
+             request = &mut interrupt_request, if response_id.is_some() && matches!(send_outcome, WsSendOutcome::Flushed) => {
+                 let command = WsRequestText {
+                     text: serde_json::json!({
+@@ -1256,6 +1302,9 @@ async fn run_websocket_response_stream(
+                     }
+                     continue;
+                 }
++                if event.is_queued_or_in_progress() {
++                    first_response_deadline = None;
++                }
+                 let model = event.response_model();
+                 // Preserve terminal usage before any accompanying notification can block.
+                 let event = match process_responses_event(event) {
+@@ -1278,6 +1327,7 @@ async fn run_websocket_response_stream(
+                 }
+                 match event {
+                     Ok(Some(event)) => {
++                        first_response_deadline = None;
+                         if let ResponseEvent::Created { response_id: id } = &event {
+                             response_id.clone_from(id);
+                         }
+diff --git a/codex-rs/codex-api/src/endpoint/responses_websocket_upload_tests.rs b/codex-rs/codex-api/src/endpoint/responses_websocket_upload_tests.rs
+index cd5adfde479774a493de234bad3931db8bbdbecf..c32b48b1b3b605ad97cdbbb64f9716d8109a7665 100644
+--- a/codex-rs/codex-api/src/endpoint/responses_websocket_upload_tests.rs
++++ b/codex-rs/codex-api/src/endpoint/responses_websocket_upload_tests.rs
+@@ -118,6 +118,7 @@ async fn upload_with_interrupt(
+             private: false,
+         },
+         TIMEOUT,
++        /*first_response_timeout*/ None,
+         telemetry,
+         /*turn_state*/ None,
+         &ResponsesWebsocketTimingLogContext::default(),
+@@ -133,6 +134,93 @@ async fn upload_with_interrupt(
+     events.try_recv().expect("expected a response event")
+ }
+ 
++async fn receive_first_response(
++    mut client: WsStream,
++    first_response_timeout: Option<Duration>,
++) -> Result<ResponseEvent, ApiError> {
++    let (tx, mut events) = mpsc::channel(8);
++    let mut completion = None;
++    run_websocket_response_stream(
++        &mut client,
++        tx,
++        WsRequestText {
++            text: r#"{"type":"response.create"}"#.into(),
++            private: false,
++        },
++        Duration::from_secs(10),
++        first_response_timeout,
++        /*telemetry*/ None,
++        /*turn_state*/ None,
++        &ResponsesWebsocketTimingLogContext::default(),
++        std::future::pending(),
++        &mut completion,
++    )
++    .await?;
++    events
++        .try_recv()
++        .and_then(|first| match first {
++            Ok(ResponseEvent::Created { .. }) => events.try_recv(),
++            first => Ok(first),
++        })
++        .expect("expected a completed response")
++}
++
++#[tokio::test(start_paused = true)]
++async fn reconnect_falls_back_before_first_response_despite_keepalives() {
++    let (client, mut server) = backpressured_websockets(1024).await;
++    let peer = tokio::spawn(async move {
++        assert_matches!(server.next().await, Some(Ok(Message::Text(_))));
++        tokio::time::sleep(Duration::from_secs(1)).await;
++        server.send(Message::Ping(Bytes::new())).await.unwrap();
++        server
++            .send(Message::Text(
++                r#"{"type":"codex.response.metadata","headers":{}}"#.into(),
++            ))
++            .await
++            .unwrap();
++        std::future::pending::<()>().await;
++    });
++    let start = Instant::now();
++    let result = receive_first_response(client, Some(TIMEOUT)).await;
++    peer.abort();
++    assert_matches!(result, Err(ApiError::WebsocketReconnectNoResponse));
++    assert_eq!(start.elapsed(), TIMEOUT);
++}
++
++#[tokio::test(start_paused = true)]
++async fn initial_request_can_wait_longer_than_reconnect_grace() {
++    let (client, mut server) = backpressured_websockets(1024).await;
++    let peer = tokio::spawn(async move {
++        assert_matches!(server.next().await, Some(Ok(Message::Text(_))));
++        tokio::time::sleep(Duration::from_secs(5)).await;
++        server
++            .send(Message::Text(COMPLETED_WITH_USAGE.into()))
++            .await
++            .unwrap();
++    });
++    let result = receive_first_response(client, /*first_response_timeout*/ None).await;
++    peer.await.unwrap();
++    assert_matches!(result, Ok(ResponseEvent::Completed { .. }));
++}
++
++#[tokio::test(start_paused = true)]
++async fn response_created_clears_the_reconnect_grace() {
++    let (client, mut server) = backpressured_websockets(1024).await;
++    let peer = tokio::spawn(async move {
++        assert_matches!(server.next().await, Some(Ok(Message::Text(_))));
++        tokio::time::sleep(Duration::from_secs(1)).await;
++        server.send(Message::Text(CREATED.into())).await.unwrap();
++        tokio::time::sleep(Duration::from_secs(4)).await;
++        server
++            .send(Message::Text(COMPLETED_WITH_USAGE.into()))
++            .await
++            .unwrap();
++    });
++    let result = receive_first_response(client, Some(TIMEOUT)).await;
++    peer.await.unwrap();
++    assert_matches!(result, Ok(ResponseEvent::Completed { .. }));
++}
++
+ #[test]
+ fn large_turn_is_one_text_message_in_bounded_frames() {
+     let at_limit = Utf8Bytes::from("a".repeat(FRAGMENT_SIZE));
+diff --git a/codex-rs/codex-api/src/error.rs b/codex-rs/codex-api/src/error.rs
+index 1822f83fe8b92f9fa306bcc6f274f837b6b21e71..8a0ca69370c34d6920aca715eae39b6413adf80a 100644
+--- a/codex-rs/codex-api/src/error.rs
++++ b/codex-rs/codex-api/src/error.rs
+@@ -18,6 +18,8 @@ pub enum ApiError {
+     Stream(String),
+     #[error("websocket request exceeds the peer's message size limit")]
+     WebsocketMessageTooLarge,
++    #[error("no response received after reconnecting the websocket")]
++    WebsocketReconnectNoResponse,
+     #[error("stream error: Incomplete response returned, reason: content_filter")]
+     ContentFilter,
+     #[error(transparent)]
+diff --git a/codex-rs/codex-api/src/sse/responses.rs b/codex-rs/codex-api/src/sse/responses.rs
+index 5cf63ecd7ddec858b9e6038eefbd040832a98be5..65b016e23cead1261448cb8293e8a0a1316e0128 100644
+--- a/codex-rs/codex-api/src/sse/responses.rs
++++ b/codex-rs/codex-api/src/sse/responses.rs
+@@ -192,6 +192,11 @@ impl ResponsesStreamEvent {
+         &self.kind
+     }
+ 
++    pub(crate) fn is_queued_or_in_progress(&self) -> bool {
++        matches!(self.kind(), "response.queued" | "response.in_progress")
++            && self.response.as_ref().is_some_and(Value::is_object)
++    }
++
+     /// Returns the effective model reported by the server, if present.
+     ///
+     /// Precedence:
+diff --git a/codex-rs/core/src/client.rs b/codex-rs/core/src/client.rs
+index c41c4290db171330e65b3c6e4e9fde8deceae65c..7ca01dc580d50788cfb71bb9898d014ba1fd1e49 100644
+--- a/codex-rs/core/src/client.rs
++++ b/codex-rs/core/src/client.rs
+@@ -184,6 +184,7 @@ const X_CODEX_WS_STREAM_REQUEST_START_MS_CLIENT_METADATA_KEY: &str =
+ const WS_REQUEST_HEADER_RESPONSES_LITE_CLIENT_METADATA_KEY: &str =
+     "ws_request_header_x_openai_internal_codex_responses_lite";
+ const RESPONSES_WEBSOCKETS_V2_BETA_HEADER_VALUE: &str = "responses_websockets=2026-02-06";
++const RECONNECT_FIRST_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+ const X_OPENAI_INTERNAL_CODEX_RESPONSES_LITE_HEADER: &str =
+     "x-openai-internal-codex-responses-lite";
+ const REALTIME_CALLS_ENDPOINT: &str = "/realtime/calls";
+@@ -2370,6 +2371,7 @@ impl ModelClientSession {
+         sampling: SamplingOptions,
+         responses_metadata: &CodexResponsesMetadata,
+         warmup: bool,
++        sampling_retry: bool,
+         request_trace: Option<W3cTraceContext>,
+         inference_trace: &InferenceTraceContext,
+     ) -> Result<WebsocketStreamOutcome> {
+@@ -2649,6 +2651,10 @@ impl ModelClientSession {
+                         "websocket connection is unavailable".to_string(),
+                     ))
+                 })?;
++            let connection_reused = self.websocket_session.connection_reused();
++            let first_response_timeout =
++                (sampling_retry && !connection_reused && reason == "connection_closed")
++                    .then_some(RECONNECT_FIRST_RESPONSE_TIMEOUT);
+             request_session_telemetry.counter(
+                 WEBSOCKET_CONTINUATION_COUNT_METRIC,
+                 /*inc*/ 1,
+@@ -2677,10 +2683,11 @@ impl ModelClientSession {
+                 payload.input,
+             );
+             let stream_result = websocket_connection
+-                .stream_request_with_observer(
++                .stream_request_with_reconnect_timeout(
+                     ws_request,
+-                    self.websocket_session.connection_reused(),
++                    connection_reused,
+                     Some(Arc::clone(&self.turn_state)),
++                    first_response_timeout,
+                     |wire| {
+                         inference_trace_attempt.record_started(
+                             wire.clone(),
+@@ -2820,6 +2827,7 @@ impl ModelClientSession {
+                 },
+                 responses_metadata,
+                 /*warmup*/ true,
++                /*sampling_retry*/ false,
+                 current_span_w3c_trace_context(),
+                 &disabled_trace,
+             )
+@@ -2884,6 +2892,7 @@ impl ModelClientSession {
+             },
+             responses_metadata,
+             inference_trace,
++            /*sampling_retry*/ false,
+         )
+         .await?
+         .into_raw_stream()
+@@ -2897,6 +2906,7 @@ impl ModelClientSession {
+         sampling: SamplingOptions,
+         responses_metadata: &CodexResponsesMetadata,
+         inference_trace: &InferenceTraceContext,
++        sampling_retry: bool,
+     ) -> Result<OpenedModelResponse> {
+         let wire_api = self.client.state.provider.info().wire_api;
+         match wire_api {
+@@ -2911,6 +2921,7 @@ impl ModelClientSession {
+                             sampling.clone(),
+                             responses_metadata,
+                             /*warmup*/ false,
++                            sampling_retry,
+                             request_trace,
+                             inference_trace,
+                         )
+diff --git a/codex-rs/core/src/compact.rs b/codex-rs/core/src/compact.rs
+index eb04dc2570c8358ebde213381f4ed923e8d539c3..3c5ec88a98ba62accf525480a8b7361a8d09e745 100644
+--- a/codex-rs/core/src/compact.rs
++++ b/codex-rs/core/src/compact.rs
+@@ -899,6 +899,7 @@ async fn drain_to_completed(
+                 // Rollout tracing currently models remote compaction only; local compaction streams
+                 // are left untraced until the reducer has a first-class local compaction lifecycle.
+                 &InferenceTraceContext::disabled(),
++                /*sampling_retry*/ false,
+             ),
+         )
+         .or_cancel(cancellation)
+diff --git a/codex-rs/core/src/compact_remote_v2.rs b/codex-rs/core/src/compact_remote_v2.rs
+index a76b1d0f815af71a86b13bacf3747b5828c5f52c..29fd1f74e9949f6ef56eb9e8f00402d31818fcc9 100644
+--- a/codex-rs/core/src/compact_remote_v2.rs
++++ b/codex-rs/core/src/compact_remote_v2.rs
+@@ -378,6 +378,7 @@ async fn run_remote_compaction_request_v2(
+             },
+             responses_metadata,
+             &trace,
++            /*sampling_retry*/ false,
+         );
+         let result = match request
+             .open(
+diff --git a/codex-rs/core/src/session/turn.rs b/codex-rs/core/src/session/turn.rs
+index 5fd0f02a38cd68084bf501cc90f2daa6e4ef7a09..3fcf5076c025105cb2d61d7f67e55967d57efe5c 100644
+--- a/codex-rs/core/src/session/turn.rs
++++ b/codex-rs/core/src/session/turn.rs
+@@ -2262,6 +2262,7 @@ async fn run_sampling_request(
+             prompt,
+             pending_audio,
+             input_item_count,
++            /*sampling_retry*/ !first_attempt,
+             unfinished_plan_id,
+             cancellation_token.child_token(),
+             &mut draining_for_mailbox,
+@@ -3163,6 +3164,7 @@ async fn try_run_sampling_request(
+     prompt: Prompt,
+     mut pending_audio: Option<codex_history::AcceptedFileAudio>,
+     input_item_count: usize,
++    sampling_retry: bool,
+     unfinished_plan_id: &mut Option<String>,
+     cancellation_token: CancellationToken,
+     draining_for_mailbox: &mut bool,
+@@ -3237,6 +3239,7 @@ async fn try_run_sampling_request(
+                 },
+                 responses_metadata,
+                 &inference_trace,
++                sampling_retry,
+             )
+             .instrument(trace_span!("stream_request"));
+         let send = async {
+diff --git a/codex-rs/ext/guardian-v2/src/async_scorer/metrics.rs b/codex-rs/ext/guardian-v2/src/async_scorer/metrics.rs
+index 1037af8932f4da2bf32bf650db9ecef918349160..245a9e6a0358c47490659ff8dea287f3bdb839fb 100644
+--- a/codex-rs/ext/guardian-v2/src/async_scorer/metrics.rs
++++ b/codex-rs/ext/guardian-v2/src/async_scorer/metrics.rs
+@@ -49,6 +49,7 @@ pub(super) fn sampler_failure_reason(error: &LunaSamplerError) -> &'static str {
+             ApiError::Transport(TransportError::Policy(_)) => "network_policy_denied",
+             ApiError::Stream(_) | ApiError::ContentFilter => "stream_error",
+             ApiError::WebsocketMessageTooLarge => "websocket_message_too_large",
++            ApiError::WebsocketReconnectNoResponse => "websocket_reconnect_no_response",
+             ApiError::ResponseIncomplete(_) => "incomplete_response",
+             ApiError::ContextWindowExceeded => "context_window_exceeded",
+             ApiError::SpendLimitExceeded(_) | ApiError::QuotaExceeded => "quota_exceeded",
+diff --git a/codex-rs/ext/guardian-v2/src/async_scorer/sampler/execution.rs b/codex-rs/ext/guardian-v2/src/async_scorer/sampler/execution.rs
+index efa5f72389354a81e1126a7824125da92612b4eb..7fbaab502201065ddf4810d7c048aba216a656df 100644
+--- a/codex-rs/ext/guardian-v2/src/async_scorer/sampler/execution.rs
++++ b/codex-rs/ext/guardian-v2/src/async_scorer/sampler/execution.rs
+@@ -115,6 +115,7 @@ impl SamplingExecution {
+                 | ApiError::RateLimitExceeded { .. }
+                 | ApiError::Stream(_)
+                 | ApiError::WebsocketMessageTooLarge
++                | ApiError::WebsocketReconnectNoResponse
+                 | ApiError::ContentFilter
+                 | ApiError::ServerOverloaded { .. }
+                 | ApiError::PolicyCapacityUnavailable { .. }
+diff --git a/codex-rs/ext/guardian-v3/src/housekeeper_transport.rs b/codex-rs/ext/guardian-v3/src/housekeeper_transport.rs
+index 85daa30b806ccc1c9d3b88e095a58104153d1338..4fa74ce25e3d39ca46db01469862377b7ebd5da7 100644
+--- a/codex-rs/ext/guardian-v3/src/housekeeper_transport.rs
++++ b/codex-rs/ext/guardian-v3/src/housekeeper_transport.rs
+@@ -166,6 +166,7 @@ impl Transport {
+             | ApiError::RateLimitExceeded { .. }
+             | ApiError::Stream(_)
+             | ApiError::WebsocketMessageTooLarge
++            | ApiError::WebsocketReconnectNoResponse
+             | ApiError::ContentFilter
+             | ApiError::ServerOverloaded { .. }
+             | ApiError::PolicyCapacityUnavailable { .. }
+diff --git a/codex-rs/protocol/src/error.rs b/codex-rs/protocol/src/error.rs
+index 0cfca0cb5040615b9fcffa7179bceebaf01daab2..83c2d1f68dc5acdd4b5f2ee4dde6ee4f81648a08 100644
+--- a/codex-rs/protocol/src/error.rs
++++ b/codex-rs/protocol/src/error.rs
+@@ -132,6 +132,9 @@ pub enum CodexErrorDetails {
+     /// The peer's WebSocket message size limit requires sending this request over HTTP.
+     #[error("websocket request exceeds the peer's message size limit")]
+     WebsocketMessageTooLarge,
++    /// A replacement WebSocket did not acknowledge the retried request before its deadline.
++    #[error("no response received after reconnecting the websocket")]
++    WebsocketReconnectNoResponse,
+     /// A response stopped by the content filter. Sampling retries need developer guidance.
+     #[error(
+         "stream disconnected before completion: Incomplete response returned, reason: content_filter"
+@@ -538,7 +541,8 @@ impl CodexErr {
+             CodexErrorDetails::ServerOverloaded
+             | CodexErrorDetails::PolicyCapacityUnavailable
+             | CodexErrorDetails::RetryLimit(_) => RetryPolicy::ServerDirected,
+-            CodexErrorDetails::WebsocketMessageTooLarge => RetryPolicy::FallBackToHttp,
++            CodexErrorDetails::WebsocketMessageTooLarge
++            | CodexErrorDetails::WebsocketReconnectNoResponse => RetryPolicy::FallBackToHttp,
+             CodexErrorDetails::Stream(..)
+             | CodexErrorDetails::ContentFilter
+             | CodexErrorDetails::RateLimitExceeded(_)
+diff --git a/codex-rs/response-debug-context/src/lib.rs b/codex-rs/response-debug-context/src/lib.rs
+index d0de3c5cc2465d0248563e57d08820d746f752d2..8ebc239190babc32ff542b20f8488136b33e1aa5 100644
+--- a/codex-rs/response-debug-context/src/lib.rs
++++ b/codex-rs/response-debug-context/src/lib.rs
+@@ -81,7 +81,9 @@ pub fn telemetry_api_error_message(error: &ApiError) -> String {
+         ApiError::Transport(transport) => telemetry_transport_error_message(transport),
+         ApiError::Api { status, .. } => format!("api error {}", status.as_u16()),
+         ApiError::Stream(err) => err.to_string(),
+-        ApiError::WebsocketMessageTooLarge => error.to_string(),
++        ApiError::WebsocketMessageTooLarge | ApiError::WebsocketReconnectNoResponse => {
++            error.to_string()
++        }
+         ApiError::ContentFilter => {
+             "Incomplete response returned, reason: content_filter".to_string()
+         }
